@@ -250,7 +250,8 @@ Consignes : français, vouvoiement, ton professionnel, chaleureux et honnête. C
       }),
     });
     const data = await rep.json();
-    const texte = rep.ok && data.content && data.content[0] && data.content[0].text;
+    // La réponse peut commencer par un bloc de réflexion : on ne garde que les blocs de texte
+    const texte = rep.ok && Array.isArray(data.content) && data.content.filter(b => b.type === 'text').map(b => b.text).join('');
     if (!texte) { console.error('compte rendu – IA :', rep.status, data?.error?.message); return { texte: simple, ia: false }; }
     return { texte: texte.trim(), ia: true };
   } catch (e) {

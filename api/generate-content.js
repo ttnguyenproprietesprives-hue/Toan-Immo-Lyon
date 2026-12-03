@@ -16,11 +16,16 @@ export default async function handler(req, res) {
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': process.env.ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01'
+        'anthropic-version': '2023-06-01',
+        // En cas de refus du modèle, l'API relance automatiquement la demande sur un modèle de secours
+        'anthropic-beta': 'server-side-fallback-2026-07-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
-        max_tokens: 4000,
+        model: 'claude-sonnet-5-5',
+        max_tokens: 8000,
+        // Rédaction simple : effort bas = réponse rapide (évite les délais d'attente Vercel)
+        output_config: { effort: 'low' },
+        fallbacks: 'default',
         messages: [{ role: 'user', content: prompt }]
       })
     });
@@ -29,6 +34,10 @@ export default async function handler(req, res) {
     if (!response.ok) {
       console.error('Anthropic', response.status, data);
       return res.status(502).json({ error: erreurIA(response.status, data) });
+    }
+    if (data.stop_reason === 'refusal') {
+      console.error('Anthropic refus', data.stop_details);
+      return res.status(502).json({ error: "L'IA a refusé de rédiger ce contenu : reformulez le sujet et réessayez." });
     }
     res.status(200).json(data);
   } catch (err) {
