@@ -4,6 +4,9 @@
     { "source": "/Décines-Charpieu.html", "destination": "/decines-charpieu.html", "permanent": true },
     { "source": "/D%C3%A9cines-Charpieu.html", "destination": "/decines-charpieu.html", "permanent": true }
   ],
+  "rewrites": [
+    { "source": "/linkedin/callback", "destination": "/api/approve?linkedin=callback" }
+  ],
   "crons": [
     { "path": "/api/relances", "schedule": "0 8 * * *" }
   ]

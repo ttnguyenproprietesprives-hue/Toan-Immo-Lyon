@@ -151,6 +151,11 @@ input:checked + .slider:before { transform: translateX(20px); }
   </section>
 
   <main class="main">
+    <!-- Connexion LinkedIn : le jeton expire tous les 60 jours, on le renouvelle ici -->
+    <div id="linkedin-bar" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:14px;">
+      <span id="linkedin-statut">💼 LinkedIn : vérification…</span>
+      <button type="button" onclick="connecterLinkedin()" style="padding:8px 16px;background:#0A66C2;color:#fff;border:0;border-radius:8px;font-weight:600;cursor:pointer;">🔗 Connecter LinkedIn</button>
+    </div>
     <div class="config-card">
       <h2>⚙️ Paramètres de génération</h2>
       <div class="fields-grid">
@@ -458,6 +463,30 @@ window.fetch = (url, opts = {}) => {
 function ouvrirApp() {
   document.getElementById('pin-screen').style.display = 'none';
   document.getElementById('app').style.display = 'block';
+  statutLinkedin();
+}
+
+// ── Connexion LinkedIn ──
+async function statutLinkedin() {
+  const el = document.getElementById('linkedin-statut');
+  try {
+    const r = await fetch('/api/approve?linkedin=status', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.status);
+    if (!d.configure) { el.textContent = '⚠️ LinkedIn : variables LINKEDIN_CLIENT_ID / LINKEDIN_CLIENT_SECRET à ajouter dans Vercel'; return; }
+    if (!d.connecte) { el.textContent = '🔴 LinkedIn non connecté : les posts LinkedIn ne seront pas publiés'; return; }
+    const jours = Math.floor((d.expireLe - Date.now()) / 86400000);
+    const date = new Date(d.expireLe).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' });
+    el.textContent = jours <= 7 ? `🟠 LinkedIn expire dans ${jours} j (${date}) : reconnectez-le` : `🟢 LinkedIn connecté jusqu'au ${date}`;
+  } catch (e) {
+    el.textContent = '⚠️ LinkedIn : statut indisponible';
+  }
+}
+async function connecterLinkedin() {
+  const r = await fetch('/api/approve?linkedin=start', { method: 'POST' });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.url) { alert(d.error || 'Impossible de lancer la connexion LinkedIn.'); return; }
+  location.href = d.url; // LinkedIn renvoie ensuite vers /linkedin/callback
 }
 async function checkPin(e) {
   e.preventDefault();

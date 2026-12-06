@@ -1,5 +1,7 @@
 import { Redis } from '@upstash/redis';
-import { nettoyerPostGoogle } from './_util.js';
+import { randomUUID } from 'crypto';
+import { nettoyerPostGoogle, esc } from './_util.js';
+import { isAdmin } from './_auth.js';
 
 export const config = { runtime: 'nodejs' };
 
@@ -57,9 +59,99 @@ async function publishInstagram(content, imageUrl) {
   return { id: publishData.id, platform: 'instagram' };
 }
 
+// ── Connexion LinkedIn (OAuth) ───────────────────────────────────────────────
+// Les jetons LinkedIn expirent au bout de 60 jours. Plutôt que de les recopier à la main
+// dans Vercel, l'admin clique sur « Connecter LinkedIn » dans le générateur : le site
+// récupère lui-même le jeton et l'identifiant du profil, et les garde dans Redis.
+// Branché sur cette route (pas de nouvelle fonction : limite de 12 routes Vercel).
+//   POST /api/approve?linkedin=start   (admin)  → { url } de la page d'autorisation LinkedIn
+//   POST /api/approve?linkedin=status  (admin)  → { connecte, expireLe }
+//   GET  /linkedin/callback  (réécrit vers /api/approve?linkedin=callback) ← retour de LinkedIn
+const SITE = 'https://www.toanimmo-lyon.fr';
+const LINKEDIN_REDIRECT = `${SITE}/linkedin/callback`;
+const LINKEDIN_KEY = 'linkedin:auth';
+
+async function linkedinAuth() {
+  const stocke = await redis.get(LINKEDIN_KEY);
+  if (stocke?.token && stocke?.personId) return stocke;
+  // Ancienne configuration manuelle (variables Vercel), en secours
+  if (process.env.LINKEDIN_ACCESS_TOKEN && process.env.LINKEDIN_PERSON_ID) {
+    return { token: process.env.LINKEDIN_ACCESS_TOKEN, personId: process.env.LINKEDIN_PERSON_ID, expiresAt: null };
+  }
+  return null;
+}
+
+async function handleLinkedin(req, res, mode) {
+  if (mode === 'start' || mode === 'status') {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Méthode non autorisée' });
+    if (!isAdmin(req)) return res.status(401).json({ error: 'Non autorisé' });
+
+    if (mode === 'status') {
+      const a = await redis.get(LINKEDIN_KEY);
+      const connecte = !!(a?.token && (!a.expiresAt || a.expiresAt > Date.now()));
+      return res.status(200).json({ connecte, expireLe: a?.expiresAt || null, configure: !!process.env.LINKEDIN_CLIENT_ID });
+    }
+
+    if (!process.env.LINKEDIN_CLIENT_ID || !process.env.LINKEDIN_CLIENT_SECRET) {
+      return res.status(500).json({ error: 'Variables LINKEDIN_CLIENT_ID / LINKEDIN_CLIENT_SECRET absentes dans Vercel.' });
+    }
+    const state = randomUUID();
+    await redis.set(`linkedin:state:${state}`, 1, { ex: 600 });
+    const url = 'https://www.linkedin.com/oauth/v2/authorization?' + new URLSearchParams({
+      response_type: 'code',
+      client_id: process.env.LINKEDIN_CLIENT_ID,
+      redirect_uri: LINKEDIN_REDIRECT,
+      state,
+      scope: 'openid profile w_member_social',
+    });
+    return res.status(200).json({ url });
+  }
+
+  if (mode === 'callback') {
+    const { code, state, error, error_description } = req.query;
+    if (error) return res.status(400).send(page('⚠️', 'Connexion annulée', `LinkedIn : ${esc(error_description || error)}`));
+    // Le « state » prouve que la demande vient bien du bouton de l'admin (valable 10 min, usage unique)
+    if (!code || !state || !(await redis.del(`linkedin:state:${state}`))) {
+      return res.status(400).send(page('⚠️', 'Lien invalide', 'Relancez « Connecter LinkedIn » depuis le générateur de contenu.'));
+    }
+    try {
+      const tokRes = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: LINKEDIN_REDIRECT,
+          client_id: process.env.LINKEDIN_CLIENT_ID,
+          client_secret: process.env.LINKEDIN_CLIENT_SECRET,
+        }),
+      });
+      const tok = await tokRes.json();
+      if (!tokRes.ok || !tok.access_token) throw new Error(tok.error_description || tok.error || `jeton (${tokRes.status})`);
+
+      const meRes = await fetch('https://api.linkedin.com/v2/userinfo', { headers: { Authorization: `Bearer ${tok.access_token}` } });
+      const me = await meRes.json();
+      if (!meRes.ok || !me.sub) throw new Error(me.message || `profil (${meRes.status})`);
+
+      const expiresIn = Number(tok.expires_in) || 60 * 86400;
+      const expiresAt = Date.now() + expiresIn * 1000;
+      await redis.set(LINKEDIN_KEY, { token: tok.access_token, personId: me.sub, nom: me.name || '', expiresAt }, { ex: expiresIn });
+      const date = new Date(expiresAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
+      return res.status(200).send(page('✅', 'LinkedIn connecté', `Compte ${esc(me.name || '')} connecté jusqu'au ${date}. Vous pouvez fermer cette page.`));
+    } catch (err) {
+      console.error('linkedin oauth:', err);
+      return res.status(500).send(page('⚠️', 'Échec de la connexion', `LinkedIn : ${esc(err.message)}`));
+    }
+  }
+
+  return res.status(400).send(page('⚠️', 'Erreur', 'Action LinkedIn inconnue.'));
+}
+
 async function publishLinkedIn(content, imageUrl) {
-  const personId = process.env.LINKEDIN_PERSON_ID;
-  const token = process.env.LINKEDIN_ACCESS_TOKEN;
+  const auth = await linkedinAuth();
+  if (!auth) throw new Error('LinkedIn non connecté : cliquez sur « Connecter LinkedIn » dans le générateur de contenu.');
+  if (auth.expiresAt && auth.expiresAt < Date.now()) throw new Error('connexion LinkedIn expirée : cliquez sur « Connecter LinkedIn » dans le générateur de contenu.');
+  const { personId, token } = auth;
   const author = `urn:li:person:${personId}`;
   let shareMedia = [];
 
@@ -108,6 +200,7 @@ async function publishLinkedIn(content, imageUrl) {
     }),
   });
   const postData = await postRes.json();
+  if (postRes.status === 401) throw new Error('connexion LinkedIn expirée : cliquez sur « Connecter LinkedIn » dans le générateur de contenu.');
   if (!postRes.ok) throw new Error(JSON.stringify(postData) || 'LinkedIn post failed');
   return { id: postData.id, platform: 'linkedin' };
 }
@@ -163,6 +256,8 @@ const TTL = 172800; // 48h, comme l'enregistrement de validation
 // ── Handler ──────────────────────────────────────────────────────────────────
 
 export default async function handler(req, res) {
+  if (req.query.linkedin) return handleLinkedin(req, res, req.query.linkedin);
+
   const { token, platform, action } = req.query;
 
   if (!token || !platform || !action) return res.status(400).send(page('⚠️', 'Erreur', 'Paramètres manquants.'));
